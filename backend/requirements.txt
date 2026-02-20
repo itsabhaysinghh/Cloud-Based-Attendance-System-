@@ -1,0 +1,8 @@
+deepface
+tf-keras
+azure-core
+azure-ai-vision-face
+flask
+opencv-python
+numpy
+requests
