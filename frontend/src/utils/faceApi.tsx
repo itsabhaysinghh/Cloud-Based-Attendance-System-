@@ -1,189 +1,147 @@
-interface FaceApiResponse {
-  isIdentical: boolean;
-  confidence: number;
-  message?: string;
+const API_URL = import.meta.env.VITE_API_URL ?? 'http://localhost:5000';
+
+// ── Timeout fetch ─────────────────────────────────────────────────────────────
+async function fetchWithTimeout(url: string, options: RequestInit, timeoutMs = 45000): Promise<Response> {
+  const controller = new AbortController();
+  const id = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    const res = await fetch(url, { ...options, signal: controller.signal });
+    clearTimeout(id);
+    return res;
+  } catch (err: any) {
+    clearTimeout(id);
+    if (err.name === 'AbortError') throw new Error('Request timed out — the server is taking too long. Please try again.');
+    throw err;
+  }
 }
 
-interface VerificationResult {
+// ── Types ─────────────────────────────────────────────────────────────────────
+
+export interface VerificationResult {
   success: boolean;
   isPresent: boolean;
   message: string;
   confidence?: number;
 }
 
-const API_URL = 'http://localhost:5000'; // Ensure this matches your backend URL
+// ── Helpers ───────────────────────────────────────────────────────────────────
 
-export async function detectFace(imageData: string): Promise<string> {
-  try {
-    console.log('Preparing image for face detection...');
-
-    // Convert base64 to blob
-    const base64Data = imageData.replace(/^data:image\/\w+;base64,/, '');
-    const byteCharacters = atob(base64Data);
-    const byteArrays = [];
-
-    for (let offset = 0; offset < byteCharacters.length; offset += 512) {
-      const slice = byteCharacters.slice(offset, offset + 512);
-      const byteNumbers = new Array(slice.length);
-      for (let i = 0; i < slice.length; i++) {
-        byteNumbers[i] = slice.charCodeAt(i);
-      }
-      const byteArray = new Uint8Array(byteNumbers);
-      byteArrays.push(byteArray);
-    }
-
-    const blob = new Blob(byteArrays, { type: 'image/jpeg' });
-
-    // Create form data
-    const formData = new FormData();
-    formData.append('image', blob, 'face.jpg');
-
-    // Call backend API
-    const response = await fetch(`${API_URL}/api/detect-face`, {
-      method: 'POST',
-      body: formData,
-    });
-
-    if (!response.ok) {
-      const errorText = await response.text();
-      throw new Error(`Face detection failed: ${response.statusText} - ${errorText}`);
-    }
-
-    const data = await response.json();
-    if (data && data.length > 0) {
-      return data[0].faceId;
-    } else {
-      throw new Error('No face detected in the image');
-    }
-  } catch (error) {
-    console.error('Error in detectFace:', error);
-    throw error;
-  }
+function base64ToBlob(imageData: string): Blob {
+  const base64 = imageData.replace(/^data:image\/\w+;base64,/, '');
+  const bytes = atob(base64);
+  const buffer = new Uint8Array(bytes.length);
+  for (let i = 0; i < bytes.length; i++) buffer[i] = bytes.charCodeAt(i);
+  return new Blob([buffer], { type: 'image/jpeg' });
 }
 
+// ── API: Detect Face ──────────────────────────────────────────────────────────
+/**
+ * Uploads an image to the backend and returns a faceId if a face is detected.
+ * Throws if no face is detected.
+ */
+export async function detectFace(imageData: string): Promise<string> {
+  const formData = new FormData();
+  formData.append('image', base64ToBlob(imageData), 'face.jpg');
+
+  const res = await fetchWithTimeout(`${API_URL}/api/detect-face`, { method: 'POST', body: formData });
+  if (!res.ok) throw new Error(`Face detection failed: ${res.statusText}`);
+
+  const data = await res.json();
+  if (!data || data.length === 0) throw new Error('No face detected in the image');
+  return data[0].faceId as string;
+}
+
+// ── API: Verify Face (faceId-based) ───────────────────────────────────────────
+/**
+ * Standard two-faceId verify. Use when you already have both faceIds.
+ */
 export async function verifyFace(
-  faceId1: string, 
-  faceId2: string, 
+  faceId1: string,
+  faceId2: string,
   studentId: string
 ): Promise<VerificationResult> {
   try {
-    console.log('Verifying faces...', { faceId1, faceId2, studentId });
-    
-    const response = await fetch(`${API_URL}/api/verify-face`, {
+    const res = await fetchWithTimeout(`${API_URL}/api/verify-face`, {
       method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-      },
-      body: JSON.stringify({
-        faceId1,
-        faceId2,
-        studentId
-      })
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ faceId1, faceId2, studentId }),
     });
-    
-    if (!response.ok) {
-      const errorText = await response.text();
-      console.error(`Verification failed with status ${response.status}: ${errorText}`);
+
+    if (!res.ok) {
+      return { success: false, isPresent: false, message: `Verification failed: ${res.statusText}` };
+    }
+
+    const data = await res.json();
+    if (data?.hasOwnProperty('isIdentical')) {
       return {
-        success: false,
-        isPresent: false,
-        message: `Verification failed: ${response.statusText}`
+        success: true,
+        isPresent: data.isIdentical,
+        message: data.message ?? (data.isIdentical ? 'Student is present' : 'Student is absent'),
+        confidence: data.confidence,
       };
     }
-    
-    const data = await response.json();
-    console.log("Verification response:", data);
-    
-    // Check if the response contains the expected fields
-    if (data && data.hasOwnProperty('isIdentical')) {
-      if (data.isIdentical === true) {
-        // Student is present
-        return {
-          success: true,
-          isPresent: true,
-          message: data.message || "Student is present",
-          confidence: data.confidence
-        };
-      } else {
-        // Student is absent
-        return {
-          success: true,
-          isPresent: false,
-          message: data.message || "Student is absent",
-          confidence: data.confidence
-        };
-      }
-    } else {
-      // Unexpected response format
-      console.error("Unexpected verification response format:", data);
-      return {
-        success: false,
-        isPresent: false,
-        message: "Verification failed with unexpected response format"
-      };
-    }
-  } catch (error) {
-    console.error("Error during verification:", error);
+    return { success: false, isPresent: false, message: 'Unexpected response from server' };
+  } catch (err) {
     return {
       success: false,
       isPresent: false,
-      message: `Verification error: ${error instanceof Error ? error.message : String(error)}`
+      message: `Verification error: ${err instanceof Error ? err.message : String(err)}`,
     };
   }
 }
 
-// Optional: Helper function to register a student face
+// ── API: Fast Verify (detect + verify in sequence, reuses captured faceId) ────
+/**
+ * Fastest attendance-check path:
+ *   1. Upload captured image → get faceId2
+ *   2. Immediately verify against registered faceId1 (embedding is cached on backend)
+ * This cuts the user-visible wait vs doing detect then verify as separate awaited steps.
+ */
+export async function verifyFaceFromImage(
+  registeredFaceId: string,
+  capturedImageData: string,
+  studentId: string
+): Promise<VerificationResult> {
+  try {
+    // Step 1: Upload captured image to get its faceId
+    const capturedFaceId = await detectFace(capturedImageData);
+
+    // Step 2: Verify — backend uses cached embedding for registeredFaceId (instant)
+    return await verifyFace(registeredFaceId, capturedFaceId, studentId);
+  } catch (err) {
+    return {
+      success: false,
+      isPresent: false,
+      message: `Face check error: ${err instanceof Error ? err.message : String(err)}`,
+    };
+  }
+}
+
+// ── API: Register Student Face ────────────────────────────────────────────────
+/**
+ * Registers a student face. Backend pre-computes and caches the embedding.
+ */
 export async function registerStudentFace(
-  studentId: string, 
+  studentId: string,
   imageData: string
 ): Promise<{ success: boolean; faceId?: string; message: string }> {
   try {
-    console.log('Registering student face...');
-
-    // Convert base64 to blob
-    const base64Data = imageData.replace(/^data:image\/\w+;base64,/, '');
-    const byteCharacters = atob(base64Data);
-    const byteArrays = [];
-
-    for (let offset = 0; offset < byteCharacters.length; offset += 512) {
-      const slice = byteCharacters.slice(offset, offset + 512);
-      const byteNumbers = new Array(slice.length);
-      for (let i = 0; i < slice.length; i++) {
-        byteNumbers[i] = slice.charCodeAt(i);
-      }
-      const byteArray = new Uint8Array(byteNumbers);
-      byteArrays.push(byteArray);
-    }
-
-    const blob = new Blob(byteArrays, { type: 'image/jpeg' });
-
-    // Create form data
     const formData = new FormData();
-    formData.append('image', blob, 'face.jpg');
+    formData.append('image', base64ToBlob(imageData), 'face.jpg');
     formData.append('studentId', studentId);
 
-    // Call backend API
-    const response = await fetch(`${API_URL}/api/register-student`, {
-      method: 'POST',
-      body: formData,
-    });
-
-    if (!response.ok) {
-      const errorText = await response.text();
-      throw new Error(`Student registration failed: ${response.statusText} - ${errorText}`);
+    const res = await fetchWithTimeout(`${API_URL}/api/register-student`, { method: 'POST', body: formData });
+    if (!res.ok) {
+      const errText = await res.text();
+      throw new Error(`Registration failed: ${res.statusText} — ${errText}`);
     }
 
-    const data = await response.json();
-    return {
-      success: true,
-      faceId: data.faceId,
-      message: data.message || "Student registered successfully"
-    };
-  } catch (error) {
-    console.error('Error in registerStudentFace:', error);
+    const data = await res.json();
+    return { success: true, faceId: data.faceId, message: data.message ?? 'Registered successfully' };
+  } catch (err) {
     return {
       success: false,
-      message: `Registration error: ${error instanceof Error ? error.message : String(error)}`
+      message: `Registration error: ${err instanceof Error ? err.message : String(err)}`,
     };
   }
 }

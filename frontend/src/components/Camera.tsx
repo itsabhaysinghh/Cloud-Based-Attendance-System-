@@ -1,65 +1,59 @@
-import React, { useRef, useEffect, useState } from 'react';
+import React, { useRef, useEffect, useState, useCallback } from 'react';
 import { Camera } from 'lucide-react';
 
 interface CameraProps {
   onCapture: (imageData: string) => void;
-  duration?: number;
 }
 
-export default function CameraComponent({ onCapture, duration = 20000 }: CameraProps) {
+export default function CameraComponent({ onCapture }: CameraProps) {
   const videoRef = useRef<HTMLVideoElement>(null);
-  const [timeLeft, setTimeLeft] = useState(duration / 1000);
-  const [isActive, setIsActive] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const [isReady, setIsReady] = useState(false);
 
+  // Auto-start camera on mount
   useEffect(() => {
-    if (isActive) {
-      const timer = setInterval(() => {
-        setTimeLeft((time) => {
-          if (time <= 1) {
-            setIsActive(false);
-            stopCamera();
-            clearInterval(timer);
-          }
-          return time - 1;
+    let stream: MediaStream | null = null;
+
+    const startCamera = async () => {
+      try {
+        stream = await navigator.mediaDevices.getUserMedia({
+          video: { facingMode: 'user', width: { ideal: 640 }, height: { ideal: 480 } },
         });
-      }, 1000);
-
-      return () => clearInterval(timer);
-    }
-  }, [isActive]);
-
-  const startCamera = async () => {
-    try {
-      const stream = await navigator.mediaDevices.getUserMedia({ video: true });
-      if (videoRef.current) {
-        videoRef.current.srcObject = stream;
+        if (videoRef.current) {
+          videoRef.current.srcObject = stream;
+          videoRef.current.onloadedmetadata = () => setIsReady(true);
+        }
+      } catch (err) {
+        console.error('Camera error:', err);
+        setError('Could not access camera. Please allow camera permissions and try again.');
       }
-      setIsActive(true);
-    } catch (err) {
-      console.error('Error accessing camera:', err);
-    }
-  };
+    };
 
-  const stopCamera = () => {
-    if (videoRef.current?.srcObject) {
-      const tracks = (videoRef.current.srcObject as MediaStream).getTracks();
-      tracks.forEach(track => track.stop());
-      videoRef.current.srcObject = null;
-    }
-  };
+    startCamera();
 
-  const captureImage = () => {
-    if (videoRef.current) {
-      const canvas = document.createElement('canvas');
-      canvas.width = videoRef.current.videoWidth;
-      canvas.height = videoRef.current.videoHeight;
-      canvas.getContext('2d')?.drawImage(videoRef.current, 0, 0);
-      const imageData = canvas.toDataURL('image/jpeg');
-      onCapture(imageData);
-      stopCamera();
-      setIsActive(false);
-    }
-  };
+    return () => {
+      stream?.getTracks().forEach(track => track.stop());
+    };
+  }, []);
+
+  const captureImage = useCallback(() => {
+    if (!videoRef.current || !isReady) return;
+    const canvas = document.createElement('canvas');
+    canvas.width = videoRef.current.videoWidth;
+    canvas.height = videoRef.current.videoHeight;
+    canvas.getContext('2d')?.drawImage(videoRef.current, 0, 0);
+    // Stop camera tracks
+    (videoRef.current.srcObject as MediaStream)?.getTracks().forEach(t => t.stop());
+    onCapture(canvas.toDataURL('image/jpeg', 0.92));
+  }, [isReady, onCapture]);
+
+  if (error) {
+    return (
+      <div className="p-4 bg-red-50 border border-red-200 rounded-lg text-red-700 text-sm text-center">
+        {error}
+      </div>
+    );
+  }
 
   return (
     <div className="relative">
@@ -67,29 +61,28 @@ export default function CameraComponent({ onCapture, duration = 20000 }: CameraP
         ref={videoRef}
         autoPlay
         playsInline
+        muted
         className="w-full rounded-lg shadow-lg"
       />
-      {!isActive ? (
-        <button
-          onClick={startCamera}
-          className="mt-4 flex items-center justify-center gap-2 bg-blue-500 text-white py-2 px-4 rounded-md hover:bg-blue-600"
-        >
-          <Camera size={20} />
-          Start Camera
-        </button>
-      ) : (
-        <div className="mt-4 space-y-4">
-          <div className="text-center text-lg font-semibold">
-            Time remaining: {timeLeft}s
-          </div>
-          <button
-            onClick={captureImage}
-            className="w-full bg-green-500 text-white py-2 px-4 rounded-md hover:bg-green-600"
-          >
-            Capture
-          </button>
+      {/* Overlay guide */}
+      {isReady && (
+        <div className="absolute inset-0 pointer-events-none flex items-center justify-center">
+          <div className="w-48 h-56 border-4 border-white border-dashed rounded-full opacity-50" />
         </div>
       )}
+      <div className="mt-3">
+        {!isReady ? (
+          <p className="text-center text-sm text-gray-500 py-2">Starting camera…</p>
+        ) : (
+          <button
+            onClick={captureImage}
+            className="w-full flex items-center justify-center gap-2 bg-green-600 text-white py-3 px-4 rounded-lg hover:bg-green-700 active:scale-95 transition-all font-semibold text-base shadow"
+          >
+            <Camera size={20} />
+            Capture Photo
+          </button>
+        )}
+      </div>
     </div>
   );
 }

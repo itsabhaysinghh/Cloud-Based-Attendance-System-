@@ -1,14 +1,19 @@
 import React, { useState, useEffect } from 'react';
-import { Student, AttendanceRecord, StudentDetails } from '../types';
+import { Student, AttendanceRecord, StudentDetails, AdminNotification } from '../types';
 import Camera from './Camera';
+import BlinkCamera from './BlinkCamera';
 import Sidebar from './Sidebar';
 import DashboardHome from './DashboardHome';
 import TimeTable from './Academics/TimeTable';
 import Marks from './Academics/Marks';
+import AttendanceCharts from './Academics/AttendanceCharts';
+import HallTicket from './Academics/HallTicket';
 import Fees from './Admin/Fees';
 import Library from './Resources/Library';
+import StudentAssignments from './Assignments/StudentAssignments';
 import { UserCircle, Menu, CheckCircle, AlertCircle } from 'lucide-react';
-import { detectFace, verifyFace, registerStudentFace } from '../utils/faceApi';
+import { verifyFaceFromImage, registerStudentFace } from '../utils/faceApi';
+import AvatarPicker, { getAvatar } from './AvatarPicker';
 
 interface StudentDashboardProps {
   student: Student;
@@ -19,6 +24,12 @@ export default function StudentDashboard({ student, onLogout }: StudentDashboard
   const [activeTab, setActiveTab] = useState('dashboard');
   const [isSidebarOpen, setIsSidebarOpen] = useState(false);
   const [studentDetails, setStudentDetails] = useState<StudentDetails | null>(null);
+  const [dpUrl, setDpUrl] = useState<string | null>(getAvatar(student.id));
+
+  // Editable display name
+  const [displayName] = useState(student.name);
+  const [nameEdit, setNameEdit] = useState(false);
+  const [nameInput, setNameInput] = useState(student.name);
 
   // Attendance states
   const [isAttendanceActive, setIsAttendanceActive] = useState(false);
@@ -30,10 +41,10 @@ export default function StudentDashboard({ student, onLogout }: StudentDashboard
 
   // Load student details
   useEffect(() => {
-    fetch(`/api/student/${student.id}/details`)
-      .then(res => res.json())
-      .then(data => setStudentDetails(data))
-      .catch(err => console.error("Failed to fetch student details", err));
+    fetch(`${import.meta.env.VITE_API_URL ?? 'http://localhost:5000'}/api/student/${student.id}/details`)
+      .then(res => res.ok ? res.json() : null)
+      .then(data => { if (data) setStudentDetails(data); })
+      .catch(err => console.warn("Student details endpoint not available", err));
   }, [student.id]);
 
   // Load attendance records
@@ -59,9 +70,36 @@ export default function StudentDashboard({ student, onLogout }: StudentDashboard
     setTimeout(() => setStatusMessage(null), 5000);
   };
 
+  // Request name change approval from admin
+  const requestNameChange = () => {
+    const trimmed = nameInput.trim();
+    if (!trimmed || trimmed === displayName) { setNameEdit(false); return; }
+
+    // Create approval notification for admin
+    const notifications: AdminNotification[] = JSON.parse(localStorage.getItem('adminNotifications') || '[]');
+    const newRequest: AdminNotification = {
+      id: crypto.randomUUID(),
+      type: 'profile_change',
+      userId: student.id,
+      userName: student.name,
+      userEmail: student.email,
+      enrollmentNo: student.enrollmentNo,
+      message: `User ${student.name} requested to change name to ${trimmed}`,
+      requestedData: { name: trimmed },
+      status: 'pending',
+      createdAt: new Date().toISOString(),
+    };
+
+    localStorage.setItem('adminNotifications', JSON.stringify([...notifications, newRequest]));
+
+    alert("Name change request sent to admin for approval.");
+    setNameEdit(false);
+    setNameInput(displayName);
+  };
+
   const handleCapture = async (imageData: string) => {
     setIsProcessing(true);
-    showMessage("Processing image...", 'info');
+    showMessage("Processing… this may take up to 30s on first use.", 'info');
     setShowCamera(false); // Hide camera while processing
 
     try {
@@ -80,14 +118,15 @@ export default function StudentDashboard({ student, onLogout }: StudentDashboard
             isFirstLogin: false,
           };
 
+          // Update BOTH users array AND currentUser so reload shows the dashboard
           const users = JSON.parse(localStorage.getItem('users') || '[]');
           const updatedUsers = users.map((u: Student) =>
             u.id === student.id ? updatedStudent : u
           );
-
           localStorage.setItem('users', JSON.stringify(updatedUsers));
+          localStorage.setItem('currentUser', JSON.stringify(updatedStudent));
+
           showMessage("Face registered successfully! You can now mark attendance.", 'success');
-          // Force reload to update parent state (simplest way without prop drilling setStudent)
           window.location.reload();
         } else {
           throw new Error(regResult.message || "Registration failed");
@@ -101,11 +140,7 @@ export default function StudentDashboard({ student, onLogout }: StudentDashboard
           return;
         }
 
-        console.log("Detecting face...");
-        // 1. Detect face (temp)
-        const newFaceId = await detectFace(imageData);
-
-        // 2. Verify against registered face
+        // Single call: detect + verify (backend uses cached embedding for speed)
         const users = JSON.parse(localStorage.getItem('users') || '[]');
         const currentStudent = users.find((u: Student) => u.id === student.id);
 
@@ -113,8 +148,7 @@ export default function StudentDashboard({ student, onLogout }: StudentDashboard
           throw new Error("Registration data missing. Please contact admin.");
         }
 
-        console.log("Verifying...");
-        const result = await verifyFace(currentStudent.faceId, newFaceId, student.id);
+        const result = await verifyFaceFromImage(currentStudent.faceId, imageData, student.id);
 
         if (result.success && result.isPresent) {
           const newRecord: AttendanceRecord = {
@@ -169,19 +203,47 @@ export default function StudentDashboard({ student, onLogout }: StudentDashboard
               <p className="text-gray-500">Wait for your teacher to start the attendance session.</p>
             </div>
           ) : showCamera ? (
-            <div className="max-w-lg mx-auto bg-black rounded-lg overflow-hidden">
-              <Camera onCapture={handleCapture} />
-              <button
-                onClick={() => setShowCamera(false)}
-                className="w-full py-2 bg-gray-800 text-white text-sm hover:bg-gray-700"
-              >
-                Cancel Camera
-              </button>
+            /* ── Blink-to-verify camera ── */
+            <div className="max-w-lg mx-auto space-y-3">
+              {/* Instruction card above camera */}
+              <div className="bg-indigo-50 border border-indigo-200 rounded-xl px-5 py-3 flex items-start gap-3">
+                <span className="text-2xl mt-0.5">👁️</span>
+                <div>
+                  <p className="font-semibold text-indigo-800 text-sm">Liveness Check Required</p>
+                  <p className="text-indigo-600 text-xs mt-0.5">
+                    Look straight at the camera, then <strong>blink once</strong>. Your attendance will be marked automatically when a blink is detected.
+                  </p>
+                </div>
+              </div>
+
+              {/* Steps */}
+              <ol className="flex items-center justify-center gap-6 text-xs text-gray-500 font-medium">
+                <li className="flex flex-col items-center gap-1">
+                  <span className="w-8 h-8 rounded-full bg-indigo-100 text-indigo-700 flex items-center justify-center font-bold">1</span>
+                  Face camera
+                </li>
+                <li className="text-gray-300 text-lg mb-4">→</li>
+                <li className="flex flex-col items-center gap-1">
+                  <span className="w-8 h-8 rounded-full bg-indigo-100 text-indigo-700 flex items-center justify-center font-bold">2</span>
+                  Blink eyes
+                </li>
+                <li className="text-gray-300 text-lg mb-4">→</li>
+                <li className="flex flex-col items-center gap-1">
+                  <span className="w-8 h-8 rounded-full bg-green-100 text-green-700 flex items-center justify-center font-bold">3</span>
+                  Auto capture
+                </li>
+              </ol>
+
+              <BlinkCamera
+                onBlink={handleCapture}
+                onCancel={() => setShowCamera(false)}
+              />
             </div>
           ) : isProcessing ? (
             <div className="flex flex-col items-center justify-center py-8">
               <div className="animate-spin rounded-full h-12 w-12 border-b-2 border-indigo-600 mb-4"></div>
-              <p className="text-gray-600">Verifying identity...</p>
+              <p className="text-gray-600 font-medium">Verifying identity…</p>
+              <p className="text-gray-400 text-sm mt-1">This may take up to 30s on the first scan</p>
             </div>
           ) : (
             <div>
@@ -198,6 +260,17 @@ export default function StudentDashboard({ student, onLogout }: StudentDashboard
             </div>
           )}
         </div>
+      </div>
+
+      {/* ── Attendance Charts ── */}
+      <div className="bg-white rounded-xl shadow-sm border border-gray-200 p-6">
+        <div className="flex items-center gap-2 mb-5">
+          <div className="w-8 h-8 bg-indigo-100 rounded-lg flex items-center justify-center">
+            <CheckCircle className="w-4 h-4 text-indigo-600" />
+          </div>
+          <h3 className="text-lg font-semibold text-gray-900">Attendance Analytics</h3>
+        </div>
+        <AttendanceCharts records={attendanceRecords} studentId={student.id} />
       </div>
 
       {/* History */}
@@ -250,40 +323,124 @@ export default function StudentDashboard({ student, onLogout }: StudentDashboard
       case 'timetable':
         return <TimeTable studentId={student.id} />;
       case 'marks':
-        return <Marks studentId={student.id} />;
+        return (
+          <Marks
+            studentId={student.id}
+            studentName={displayName}
+            enrollmentNo={(student as any).enrollmentNo ?? student.id}
+            course={(student as any).course ?? 'CSE'}
+            joinYear={(student as any).joinYear ?? 2022}
+          />
+        );
       case 'fees':
         return <Fees studentId={student.id} />;
+      case 'assignments':
+        return (
+          <StudentAssignments
+            studentId={student.id}
+            studentName={displayName}
+            enrollmentNo={(student as any).enrollmentNo ?? student.id}
+            studentCourse={(student as any).course ?? 'CSE'}
+          />
+        );
+      case 'hall-ticket':
+        return (
+          <HallTicket
+            studentName={displayName}
+            enrollmentNo={(student as any).enrollmentNo ?? student.id}
+            course={(student as any).course ?? 'CSE'}
+            joinYear={(student as any).joinYear ?? 2022}
+            photoUrl={(student as any).avatarUrl ?? null}
+          />
+        );
       case 'library':
         return <Library studentId={student.id} />;
       case 'profile':
         return (
-          <div className="bg-white rounded-lg shadow-sm border border-gray-200 p-8 max-w-2xl mx-auto">
-            <h2 className="text-2xl font-bold text-gray-900 mb-6">Student Profile</h2>
-            <div className="space-y-4">
-              <div>
-                <label className="block text-sm font-medium text-gray-500">Name</label>
-                <p className="text-lg text-gray-900 font-medium">{student.name}</p>
+          <div className="max-w-2xl mx-auto space-y-6">
+            {/* Profile card */}
+            <div className="bg-white rounded-xl shadow-sm border border-gray-200 overflow-hidden">
+              {/* Cover banner */}
+              <div className="h-28 bg-gradient-to-r from-indigo-500 via-purple-500 to-pink-500" />
+              <div className="px-8 pb-8">
+                {/* Avatar — overlaps the banner */}
+                <div className="-mt-14 mb-4">
+                  <AvatarPicker
+                    userId={student.id}
+                    name={student.name}
+                    size="lg"
+                    onAvatarChange={url => setDpUrl(url)}
+                  />
+                </div>
+
+                <div className="mt-2">
+                  {nameEdit ? (
+                    <div className="flex items-center gap-2">
+                      <input
+                        autoFocus
+                        value={nameInput}
+                        onChange={e => setNameInput(e.target.value)}
+                        onKeyDown={e => { if (e.key === 'Enter') requestNameChange(); if (e.key === 'Escape') setNameEdit(false); }}
+                        className="text-2xl font-bold text-gray-900 border-b-2 border-indigo-400 focus:outline-none bg-transparent w-full max-w-xs"
+                      />
+                      <button onClick={requestNameChange} className="text-xs bg-indigo-600 hover:bg-indigo-700 text-white px-3 py-1.5 rounded-lg font-semibold transition">Request</button>
+                      <button onClick={() => { setNameEdit(false); setNameInput(displayName); }} className="text-xs text-gray-500 hover:text-gray-700 px-2 py-1.5">Cancel</button>
+                    </div>
+                  ) : (
+                    <div className="flex items-center gap-2 group">
+                      <h2 className="text-2xl font-bold text-gray-900">{displayName}</h2>
+                      <button
+                        onClick={() => { setNameEdit(true); setNameInput(displayName); }}
+                        title="Edit name"
+                        className="opacity-0 group-hover:opacity-100 transition-opacity text-gray-400 hover:text-indigo-600 p-1 rounded"
+                      >
+                        ✏️
+                      </button>
+                    </div>
+                  )}
+                  <p className="text-indigo-600 font-medium text-sm mt-0.5">Student</p>
+                </div>
+
+                <div className="mt-6 grid grid-cols-1 sm:grid-cols-2 gap-4">
+                  {[
+                    { label: 'Enrollment Number', value: (student as any).enrollmentNo ?? student.id },
+                    { label: 'Course / Branch', value: (student as any).course ?? 'CSE' },
+                    { label: 'Email', value: student.email },
+                    { label: 'Program', value: studentDetails?.program ?? 'B.Tech Computer Science' },
+                    { label: 'Batch', value: studentDetails?.batch ?? `${(student as any).joinYear ?? 2022}–${((student as any).joinYear ?? 2022) + 4}` },
+                    { label: 'Semester', value: studentDetails?.semester != null ? `Semester ${studentDetails.semester}` : 'Semester 1' },
+                    { label: 'CGPA', value: studentDetails?.cgpa ?? '8.4' },
+                  ].map(({ label, value }) => (
+                    <div key={label} className="bg-gray-50 rounded-xl p-4">
+                      <p className="text-xs font-semibold text-gray-400 uppercase tracking-wide mb-1">{label}</p>
+                      <p className="text-base font-semibold text-gray-900">{value}</p>
+                    </div>
+                  ))}
+                </div>
+
+                {/* Password Change Section */}
+                <div className="mt-8 pt-8 border-t border-gray-100">
+                  <h3 className="text-lg font-bold text-gray-900 mb-4">Security</h3>
+                  <button
+                    onClick={() => {
+                      const newPass = prompt("Enter new password:");
+                      if (newPass && newPass.length >= 6) {
+                        const users = JSON.parse(localStorage.getItem('users') || '[]');
+                        const updated = users.map((u: any) => u.id === student.id ? { ...u, password: newPass } : u);
+                        localStorage.setItem('users', JSON.stringify(updated));
+                        const cur = JSON.parse(localStorage.getItem('currentUser') || '{}');
+                        localStorage.setItem('currentUser', JSON.stringify({ ...cur, password: newPass }));
+                        alert("Password updated successfully!");
+                      } else if (newPass) {
+                        alert("Password must be at least 6 characters.");
+                      }
+                    }}
+                    className="px-4 py-2 bg-gray-100 text-gray-700 rounded-lg font-semibold hover:bg-gray-200 transition"
+                  >
+                    Change Password
+                  </button>
+                </div>
               </div>
-              <div>
-                <label className="block text-sm font-medium text-gray-500">Email</label>
-                <p className="text-lg text-gray-900 font-medium">{student.email}</p>
-              </div>
-              <div>
-                <label className="block text-sm font-medium text-gray-500">Student ID</label>
-                <p className="text-lg text-gray-900 font-medium">{student.id}</p>
-              </div>
-              {studentDetails && (
-                <>
-                  <div>
-                    <label className="block text-sm font-medium text-gray-500">Program</label>
-                    <p className="text-lg text-gray-900 font-medium">{studentDetails.program}</p>
-                  </div>
-                  <div>
-                    <label className="block text-sm font-medium text-gray-500">Batch</label>
-                    <p className="text-lg text-gray-900 font-medium">{studentDetails.batch}</p>
-                  </div>
-                </>
-              )}
             </div>
           </div>
         );
@@ -299,9 +456,11 @@ export default function StudentDashboard({ student, onLogout }: StudentDashboard
         activeTab={activeTab}
         setActiveTab={setActiveTab}
         onLogout={onLogout}
-        studentName={student.name}
+        studentName={displayName}
         isOpen={isSidebarOpen}
         toggleSidebar={() => setIsSidebarOpen(!isSidebarOpen)}
+        avatarUrl={dpUrl}
+        role="student"
       />
 
       {/* Main Content */}

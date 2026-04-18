@@ -13,285 +13,325 @@ from flask_cors import CORS
 from werkzeug.utils import secure_filename
 from deepface import DeepFace
 
-# Flask app setup
+# ─── Flask Setup ─────────────────────────────────────────────────────────────
 app = Flask(__name__)
 app.secret_key = ''.join(random.choice(string.ascii_letters + string.digits) for _ in range(32))
-CORS(app)
 
-# Directories
-REGISTERED_FOLDER = os.path.join(os.getcwd(), "registered_faces")
-CAPTURED_FOLDER = os.path.join(os.getcwd(), "captured_faces")
+# ALLOWED_ORIGINS env var: comma-separated list (e.g. "https://myapp.vercel.app")
+# Leave unset for local dev — defaults to wildcard.
+_origins_env = os.environ.get('ALLOWED_ORIGINS', '*')
+_allowed_origins = [o.strip() for o in _origins_env.split(',')] if _origins_env != '*' else '*'
+CORS(app, origins=_allowed_origins)
+
+# ─── Directories ─────────────────────────────────────────────────────────────
+BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+REGISTERED_FOLDER = os.path.join(BASE_DIR, "registered_faces")
+CAPTURED_FOLDER   = os.path.join(BASE_DIR, "captured_faces")
 os.makedirs(REGISTERED_FOLDER, exist_ok=True)
-os.makedirs(CAPTURED_FOLDER, exist_ok=True)
+os.makedirs(CAPTURED_FOLDER,   exist_ok=True)
 
-# Database files
-FACE_DB_PATH = os.path.join(os.getcwd(), "face_db.json")
-STUDENT_DB_PATH = os.path.join(os.getcwd(), "student_db.json")
-ATTENDANCE_LOG_PATH = os.path.join(os.getcwd(), "attendance_log.json")
+# ─── Database Files ───────────────────────────────────────────────────────────
+FACE_DB_PATH      = os.path.join(BASE_DIR, "face_db.json")
+STUDENT_DB_PATH   = os.path.join(BASE_DIR, "student_db.json")
+ATTENDANCE_LOG_PATH = os.path.join(BASE_DIR, "attendance_log.json")
 
-# Logging
+# ─── Logging ──────────────────────────────────────────────────────────────────
 logging.basicConfig(
     level=logging.INFO,
-    format='%(asctime)s - %(name)s - %(levelname)s - %(message)s',
-    handlers=[logging.FileHandler("app.log"), logging.StreamHandler()]
+    format='%(asctime)s %(levelname)s %(message)s',
+    handlers=[logging.FileHandler(os.path.join(BASE_DIR, "app.log")), logging.StreamHandler()]
 )
 logger = logging.getLogger(__name__)
 
-# Initialize DBs
-def initialize_db_files():
+# ─── DeepFace Config ──────────────────────────────────────────────────────────
+# Facenet is faster than VGG-Face; opencv is the fastest detector backend
+MODEL_NAME = "Facenet"
+DETECTOR   = "opencv"
+METRIC     = "cosine"
+# Cosine threshold: faces with distance <= threshold are the same person
+# Facenet cosine threshold from DeepFace defaults is 0.40 (lower = stricter)
+SIMILARITY_THRESHOLD = 0.40
+
+# ─── In-memory embedding cache: { faceId: np.ndarray } ──────────────────────
+_embedding_cache: dict = {}
+
+# ─── DB Helpers ──────────────────────────────────────────────────────────────
+def load_json(path: str) -> dict:
+    try:
+        if os.path.exists(path):
+            with open(path, 'r') as f:
+                return json.load(f)
+    except Exception:
+        pass
+    return {}
+
+def save_json(path: str, data: dict):
+    with open(path, 'w') as f:
+        json.dump(data, f, indent=2)
+
+def initialize_dbs():
     for path in [FACE_DB_PATH, STUDENT_DB_PATH, ATTENDANCE_LOG_PATH]:
         if not os.path.exists(path):
-            with open(path, 'w') as f:
-                json.dump({}, f)
+            save_json(path, {})
 
-initialize_db_files()
+initialize_dbs()
 
-# Pre-load DeepFace model to avoid first-request lag
-logger.info("Loading DeepFace model (VGG-Face)... this may take a moment.")
+# ─── Warm-up: force full TF graph compilation at startup ─────────────────────
+logger.info(f"Warming up DeepFace model ({MODEL_NAME}) — first request will be instant…")
 try:
-    # We build it once to cache it in memory (DeepFace uses lru_cache or singletons internally usually)
-    DeepFace.build_model("VGG-Face")
-    logger.info("DeepFace model loaded successfully.")
+    # Create a tiny blank image and run a real represent() call.
+    # This forces TensorFlow to JIT-compile the full graph NOW,
+    # so every subsequent API call takes ~1s instead of 20-40s.
+    _warmup_img = np.ones((160, 160, 3), dtype=np.uint8) * 128
+    _warmup_path = os.path.join(BASE_DIR, "_warmup.jpg")
+    import cv2 as _cv2
+    _cv2.imwrite(_warmup_path, _warmup_img)
+    try:
+        DeepFace.represent(
+            img_path=_warmup_path,
+            model_name=MODEL_NAME,
+            detector_backend=DETECTOR,
+            enforce_detection=False,  # blank image has no face — that's fine
+        )
+    except Exception:
+        pass  # warmup errors are expected (no face in blank image)
+    finally:
+        if os.path.exists(_warmup_path):
+            os.remove(_warmup_path)
+    logger.info("Model warm-up complete — ready to serve requests.")
 except Exception as e:
-    logger.error(f"Error loading DeepFace model: {e}")
+    logger.error(f"Failed to warm up model: {e}")
 
+# ─── Warm Embedding Cache from Registered Students ───────────────────────────
+def warm_embedding_cache():
+    """Load stored embeddings from face_db.json into memory on startup."""
+    face_db = load_json(FACE_DB_PATH)
+    loaded = 0
+    for face_id, record in face_db.items():
+        emb = record.get("embedding")
+        if emb:
+            _embedding_cache[face_id] = np.array(emb, dtype=np.float32)
+            loaded += 1
+    logger.info(f"Warmed embedding cache with {loaded} entries.")
+
+warm_embedding_cache()
+
+# ─── Embedding Helpers ────────────────────────────────────────────────────────
+def get_embedding(img_path: str) -> np.ndarray:
+    """Extract a face embedding from an image file path."""
+    result = DeepFace.represent(
+        img_path=img_path,
+        model_name=MODEL_NAME,
+        detector_backend=DETECTOR,
+        enforce_detection=True,
+    )
+    emb = result[0]["embedding"]
+    return np.array(emb, dtype=np.float32)
+
+def cosine_distance(a: np.ndarray, b: np.ndarray) -> float:
+    norm_a = np.linalg.norm(a)
+    norm_b = np.linalg.norm(b)
+    if norm_a == 0 or norm_b == 0:
+        return 1.0
+    return float(1.0 - np.dot(a, b) / (norm_a * norm_b))
+
+def resolve_image_path(face_id: str) -> str | None:
+    """Map a faceId string to an absolute image path."""
+    if face_id.startswith("file:"):
+        filename = face_id[len("file:"):]
+        for folder in [REGISTERED_FOLDER, CAPTURED_FOLDER]:
+            candidate = os.path.join(folder, filename)
+            if os.path.exists(candidate):
+                return candidate
+    return None
+
+# ─── API: Detect Face ─────────────────────────────────────────────────────────
 @app.route('/api/detect-face', methods=['POST'])
 def detect_face():
     if 'image' not in request.files:
         return jsonify({"error": "No image uploaded"}), 400
-    
+
     file = request.files['image']
     filename = f"captured_{uuid.uuid4()}.jpg"
     path = os.path.join(CAPTURED_FOLDER, filename)
     file.save(path)
-    
-    try:
-        # Verify a face exists using DeepFace
-        # enforce_detection=True ensures we actually see a face
-        # We use a faster detector for detection if possible, or same VGG
-        # 'opencv' backend is fast for detection
-        logger.info(f"Detecting face in {filename}...")
-        
-        # We just want to know if there is a face. extract_faces returns a list.
-        # Use 'opencv' or 'ssd' or 'mtcnn'. 'opencv' is default and fast.
-        faces = DeepFace.extract_faces(img_path=path, detector_backend='opencv', enforce_detection=True)
-        
-        if not faces:
-             # Should be caught by enforce_detection=True (raises ValueErr)
-             return jsonify([]), 200
 
-        # Return the face ID (filename) as the identifier
-        return jsonify([{"faceId": f"file:{filename}"}]), 200
+    try:
+        logger.info(f"Detecting face in {filename}")
+        # extract_faces raises ValueError if no face; use that to validate
+        DeepFace.extract_faces(
+            img_path=path,
+            detector_backend=DETECTOR,
+            enforce_detection=True
+        )
+        face_id = f"file:{filename}"
+        return jsonify([{"faceId": face_id}]), 200
 
     except ValueError:
-        logger.warning("No face detected by DeepFace")
+        logger.warning("No face found in uploaded image")
+        os.remove(path)
         return jsonify([]), 200
     except Exception as e:
-        logger.error(f"Error in detect_face: {e}")
+        logger.error(f"detect_face error: {e}")
+        os.remove(path)
         return jsonify({"error": str(e)}), 500
 
-@app.route('/api/verify-face', methods=['POST'])
-def verify_face():
-    data = request.json
-    face_id1 = data.get('faceId1') # Registered (Reference)
-    face_id2 = data.get('faceId2') # Captured (Probe)
-    student_id = data.get('studentId')
-    
-    if not face_id1 or not face_id2:
-        return jsonify({"error": "Missing face IDs"}), 400
-
-    # Parse filenames from IDs (assuming format "file:filename.jpg")
-    # Actually, for registered faces, face_id1 might be from the old system (face_uuid).
-    # We need to handle that.
-    # If the system sends "face_..." it might be old. 
-    # BUT, the frontend sends what `detect_face` returns.
-    # The `detect_face` above returns "file:filename".
-    # The student record likely contains the "faceId" from registration.
-    
-    # helper to resolve path
-    def resolve_path(face_id):
-        if face_id.startswith("file:"):
-            fname = face_id.split(":", 1)[1]
-            # Check both folders
-            p1 = os.path.join(CAPTURED_FOLDER, fname)
-            if os.path.exists(p1): return p1
-            p2 = os.path.join(REGISTERED_FOLDER, fname)
-            if os.path.exists(p2): return p2
-        # Fallback for old system or if logic differs
-        # Maybe it's just a filename
-        p3 = os.path.join(CAPTURED_FOLDER, face_id)
-        if os.path.exists(p3): return p3
-        return None
-
-    path1 = resolve_path(face_id1)
-    path2 = resolve_path(face_id2)
-    
-    if not path1 or not path2:
-        logger.error(f"Could not find images for {face_id1} or {face_id2}")
-        return jsonify({"isIdentical": False, "message": "Images not found"}), 404
-
-    try:
-        logger.info(f"Verifying {path1} vs {path2}")
-        result = DeepFace.verify(
-            img1_path=path1, 
-            img2_path=path2, 
-            model_name="VGG-Face", 
-            detector_backend="opencv",
-            distance_metric="cosine",
-            enforce_detection=False # We already detected faces in detect_face
-        )
-        
-        verified = result['verified']
-        distance = result['distance']
-        threshold = result['threshold']
-        
-        logger.info(f"DeepFace result: verified={verified}, distance={distance}, threshold={threshold}")
-        
-        # Log attendance if successful
-        if verified:
-            log_attendance(student_id, "present")
-            return jsonify({
-                "isIdentical": True,
-                "confidence": 1.0 - distance, # approximation
-                "message": "Student is present"
-            })
-        else:
-             # log absent?
-             return jsonify({
-                 "isIdentical": False,
-                 "confidence": 1.0 - distance,
-                 "message": "Face mismatch - Student absent"
-             })
-
-    except Exception as e:
-        logger.error(f"Verification error: {e}")
-        return jsonify({"error": str(e)}), 500
-
+# ─── API: Register Student ────────────────────────────────────────────────────
 @app.route('/api/register-student', methods=['POST'])
 def register_student():
-    # This is a new endpoint to handle saving the image permanently
-    if 'image' not in request.files:
-        return jsonify({"error": "No image"}), 400
-    
-    file = request.files['image']
     student_id = request.form.get('studentId')
-    
+    if not student_id or 'image' not in request.files:
+        return jsonify({"error": "studentId and image are required"}), 400
+
+    file = request.files['image']
     filename = f"registered_{student_id}_{uuid.uuid4()}.jpg"
     path = os.path.join(REGISTERED_FOLDER, filename)
     file.save(path)
-    
-    # Return the new face ID
-    return jsonify({
-        "success": True, 
-        "faceId": f"file:{filename}",
-        "message": "Student registered"
-    })
 
-def log_attendance(student_id, status):
-    # Simple log handling
     try:
-        with open(ATTENDANCE_LOG_PATH, 'r') as f:
-            logs = json.load(f)
-            
-        today = datetime.date.today().isoformat()
-        if today not in logs: logs[today] = []
-        
-        # Check if already logged?
-        # For simplicity, just append
-        logs[today].append({
+        logger.info(f"Registering student {student_id}")
+
+        # Extract and cache embedding immediately at registration
+        emb = get_embedding(path)
+        face_id = f"file:{filename}"
+
+        # Cache in memory
+        _embedding_cache[face_id] = emb
+
+        # Persist embedding in face_db.json
+        face_db = load_json(FACE_DB_PATH)
+        face_db[face_id] = {
             "student_id": student_id,
-            "status": status,
-            "time": datetime.datetime.now().isoformat()
-        })
-        
-        with open(ATTENDANCE_LOG_PATH, 'w') as f:
-            json.dump(logs, f, indent=2)
-        with open(ATTENDANCE_LOG_PATH, 'w') as f:
-            json.dump(logs, f, indent=2)
+            "embedding": emb.tolist(),
+            "registered_at": str(datetime.datetime.now()),
+        }
+        save_json(FACE_DB_PATH, face_db)
+
+        # Update student_db.json
+        student_db = load_json(STUDENT_DB_PATH)
+        student_db[student_id] = {
+            "face_id": face_id,
+            "registered_at": str(datetime.datetime.now()),
+        }
+        save_json(STUDENT_DB_PATH, student_db)
+
+        logger.info(f"Registered {student_id} with faceId={face_id}")
+        return jsonify({"success": True, "faceId": face_id, "message": "Student registered successfully"}), 200
+
+    except ValueError as e:
+        logger.warning(f"No face detected during registration: {e}")
+        os.remove(path)
+        return jsonify({"error": "No clear face detected in the image. Please try again in better lighting."}), 400
     except Exception as e:
-        logger.error(f"Error logging attendance: {e}")
+        logger.error(f"register_student error: {e}")
+        if os.path.exists(path):
+            os.remove(path)
+        return jsonify({"error": str(e)}), 500
 
-# --- MOCK DATA GENERATORS FOR COLLEGE PORTAL ---
+# ─── API: Verify Face ─────────────────────────────────────────────────────────
+@app.route('/api/verify-face', methods=['POST'])
+def verify_face():
+    data       = request.json or {}
+    face_id1   = data.get('faceId1')   # registered face (reference)
+    face_id2   = data.get('faceId2')   # captured face   (probe)
+    student_id = data.get('studentId')
 
-def get_mock_timetable(student_id):
-    # Static mock schedule
-    return {
-        "Monday": [
-            {"time": "09:00 - 10:00", "subject": "Data Structures", "location": "Room 301"},
-            {"time": "10:00 - 11:00", "subject": "Operating Systems", "location": "Lab A"},
-            {"time": "11:15 - 12:15", "subject": "Mathematics IV", "location": "Room 204"}
-        ],
-        "Tuesday": [
-            {"time": "09:00 - 11:00", "subject": "Web Development Lab", "location": "Lab B"},
-            {"time": "11:15 - 12:15", "subject": "Database Systems", "location": "Room 305"}
-        ],
-        "Wednesday": [
-            {"time": "09:00 - 10:00", "subject": "Data Structures", "location": "Room 301"},
-            {"time": "10:00 - 11:00", "subject": "Operating Systems", "location": "Room 305"},
-            {"time": "14:00 - 16:00", "subject": "Soft Skills", "location": "Seminar Hall"}
-        ],
-        "Thursday": [
-            {"time": "09:00 - 10:00", "subject": "Mathematics IV", "location": "Room 204"},
-            {"time": "10:00 - 11:00", "subject": "Database Systems", "location": "Room 305"},
-            {"time": "14:00 - 17:00", "subject": "Major Project", "location": "Innovation Center"}
-        ],
-        "Friday": [
-            {"time": "09:00 - 11:00", "subject": "Machine Learning", "location": "Room 401"},
-            {"time": "11:15 - 12:15", "subject": "Cloud Computing", "location": "Room 402"}
-        ]
-    }
+    if not face_id1 or not face_id2:
+        return jsonify({"error": "faceId1 and faceId2 are required"}), 400
 
-def get_mock_marks(student_id):
-    return [
-        {"semester": "Sem 5", "subject": "Data Structures", "marks": 85, "grade": "A", "credits": 4},
-        {"semester": "Sem 5", "subject": "Operating Systems", "marks": 78, "grade": "B+", "credits": 4},
-        {"semester": "Sem 5", "subject": "Database Systems", "marks": 92, "grade": "O", "credits": 3},
-        {"semester": "Sem 4", "subject": "Algorithms", "marks": 88, "grade": "A+", "credits": 4},
-        {"semester": "Sem 4", "subject": "Computer Networks", "marks": 75, "grade": "B", "credits": 3}
-    ]
+    try:
+        logger.info(f"Verifying {student_id}: ref={face_id1} probe={face_id2}")
 
-def get_mock_fees(student_id):
-    return [
-        {"id": "F101", "description": "Semester 5 Tuition Fee", "amount": 45000, "dueDate": "2025-08-15", "status": "Paid", "paymentDate": "2025-08-10"},
-        {"id": "F102", "description": "Exam Fee (Dec 2025)", "amount": 1500, "dueDate": "2025-11-20", "status": "Pending", "paymentDate": None},
-        {"id": "F103", "description": "Hostel Fee (Sem 5)", "amount": 25000, "dueDate": "2025-09-01", "status": "Overdue", "paymentDate": None}
-    ]
+        # ── Step 1: Get reference embedding (from cache if possible) ──────────
+        ref_emb = _embedding_cache.get(face_id1)
+        if ref_emb is None:
+            ref_path = resolve_image_path(face_id1)
+            if not ref_path:
+                return jsonify({"error": "Registered face image not found. Please re-register."}), 404
+            ref_emb = get_embedding(ref_path)
+            _embedding_cache[face_id1] = ref_emb
 
-def get_mock_library(student_id):
-    return [
-        {"id": "B001", "confirmDate": "2025-09-10", "returnDate": "2025-09-24", "title": "Introduction to Algorithms", "status": "Borrowed"},
-        {"id": "B002", "confirmDate": "2025-08-01", "returnDate": "2025-08-15", "title": "Clean Code", "status": "Returned"}
-    ]
+        # ── Step 2: Get probe embedding (compute fresh; cache it too) ─────────
+        probe_emb = _embedding_cache.get(face_id2)
+        if probe_emb is None:
+            probe_path = resolve_image_path(face_id2)
+            if not probe_path:
+                return jsonify({"error": "Captured face image not found."}), 404
+            probe_emb = get_embedding(probe_path)
+            _embedding_cache[face_id2] = probe_emb
 
-# --- NEW API ENDPOINTS ---
+        # ── Step 3: Cosine distance comparison ────────────────────────────────
+        distance   = cosine_distance(ref_emb, probe_emb)
+        confidence = round((1.0 - distance) * 100, 2)   # 0-100%
+        is_match   = distance <= SIMILARITY_THRESHOLD
 
-@app.route('/api/student/<student_id>/details', methods=['GET'])
-def get_student_details(student_id):
-    # In a real app, query DB. For now mock.
-    return jsonify({
-        "id": student_id,
-        "program": "B.Tech Computer Science",
-        "batch": "2023-2027",
-        "semester": 5,
-        "cgpa": 8.5,
-        "attendance_percentage": 87.5
-    })
+        logger.info(f"Distance={distance:.4f} confidence={confidence}% match={is_match}")
 
-@app.route('/api/student/<student_id>/timetable', methods=['GET'])
-def get_student_timetable(student_id):
-    return jsonify(get_mock_timetable(student_id))
+        # ── Step 4: Log attendance if matched ─────────────────────────────────
+        if is_match and student_id:
+            attendance_log = load_json(ATTENDANCE_LOG_PATH)
+            today = str(datetime.date.today())
+            if today not in attendance_log:
+                attendance_log[today] = {}
+            attendance_log[today][student_id] = {
+                "timestamp": str(datetime.datetime.now()),
+                "confidence": confidence,
+            }
+            save_json(ATTENDANCE_LOG_PATH, attendance_log)
 
-@app.route('/api/student/<student_id>/marks', methods=['GET'])
-def get_student_marks(student_id):
-    return jsonify(get_mock_marks(student_id))
+        return jsonify({
+            "isIdentical": is_match,
+            "confidence": confidence,
+            "distance": round(distance, 4),
+            "message": (
+                f"Identity confirmed ({confidence:.1f}% confidence)" if is_match
+                else f"Face does not match ({confidence:.1f}% similarity)"
+            )
+        }), 200
 
-@app.route('/api/student/<student_id>/fees', methods=['GET'])
-def get_student_fees(student_id):
-    return jsonify(get_mock_fees(student_id))
+    except ValueError as e:
+        logger.warning(f"verify_face face extraction failed: {e}")
+        return jsonify({
+            "isIdentical": False,
+            "confidence": 0,
+            "message": "Could not extract face from image. Ensure your face is clearly visible."
+        }), 200
+    except Exception as e:
+        logger.error(f"verify_face error: {e}")
+        return jsonify({"error": str(e)}), 500
 
-@app.route('/api/student/<student_id>/library', methods=['GET'])
-def get_student_library(student_id):
-    return jsonify(get_mock_library(student_id))
+# ─── API: Reset All Data ──────────────────────────────────────────────────────
+@app.route('/api/reset-data', methods=['POST'])
+def reset_data():
+    """Deletes all registered faces, captured faces, and database files."""
+    try:
+        global _embedding_cache
+        _embedding_cache = {}
 
+        for folder in [REGISTERED_FOLDER, CAPTURED_FOLDER]:
+            for f in os.listdir(folder):
+                os.remove(os.path.join(folder, f))
+
+        for path in [FACE_DB_PATH, STUDENT_DB_PATH, ATTENDANCE_LOG_PATH]:
+            save_json(path, {})
+
+        logger.info("All data reset successfully.")
+        return jsonify({"success": True, "message": "All data cleared."}), 200
+    except Exception as e:
+        logger.error(f"reset_data error: {e}")
+        return jsonify({"error": str(e)}), 500
+
+# ─── API: Get Attendance ──────────────────────────────────────────────────────
+@app.route('/api/attendance', methods=['GET'])
+def get_attendance():
+    attendance_log = load_json(ATTENDANCE_LOG_PATH)
+    return jsonify(attendance_log), 200
+
+# ─── API: Health Check ────────────────────────────────────────────────────────
+@app.route('/api/health', methods=['GET'])
+def health():
+    return jsonify({"status": "ok", "model": MODEL_NAME, "cached_embeddings": len(_embedding_cache)}), 200
+
+# ─── Run ──────────────────────────────────────────────────────────────────────
 if __name__ == '__main__':
-    app.run(host='0.0.0.0', port=5000, debug=True)
+    app.run(host='0.0.0.0', port=5000, debug=False)

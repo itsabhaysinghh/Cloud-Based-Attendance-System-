@@ -14,6 +14,7 @@
     "@azure-rest/ai-vision-face": "^1.0.0-beta.3",
     "@azure/cognitiveservices-face": "^5.0.0",
     "buffer": "^6.0.3",
+    "face-api.js": "^0.22.2",
     "lucide-react": "^0.344.0",
     "react": "^18.3.1",
     "react-dom": "^18.3.1"

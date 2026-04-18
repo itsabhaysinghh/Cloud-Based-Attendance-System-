@@ -3,6 +3,8 @@ tf-keras
 azure-core
 azure-ai-vision-face
 flask
-opencv-python
+flask-cors
+opencv-python-headless
 numpy
 requests
+gunicorn
